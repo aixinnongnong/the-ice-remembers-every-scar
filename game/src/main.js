@@ -80,8 +80,12 @@ const G = {
   scars: new ScarField(),
   camera: { x: 24, scale: 30 },
   cameraGoal: { x: 24, scale: 30 },
-  aim: { active: false, angle: 0, power: 6.3, spin: 0.55, drawPower: 6.3, predicted: null },
+  aim: { active: false, angle: 0, power: 6.3, spin: 0.55, drawPower: 6.3, predicted: null, call: 'FREE AIM', forecast: null },
   brush: { x: 0, z: 0, active: false, visible: false, team: 0, trail: [] },
+  annotations: [], // mechanism callouts on posed/title scenes only
+  endScores: [], // [{you, them}] per finished end, for the scoreboard
+  muted: sound.muted,
+  calledShot: null, // {call, targetId, rivalBefore} graded on settle
   particles: [],
   floaters: [],
   banner: null,
@@ -235,6 +239,7 @@ function showChallengeMenu() {
       label: `${i + 1}. ${c.name}`,
       badge: done.has(c.id) ? '✓' : '',
       lines: [c.goal.text, `${c.throws} stone${c.throws > 1 ? 's' : ''} · ${VENUES[c.venue].name}`],
+      preview: `${c.throws} stone${c.throws > 1 ? 's' : ''} · ${VENUES[c.venue].name} — ${c.hint}`,
     })),
   };
 }
@@ -311,6 +316,10 @@ function startMatch({ mode, venue, rival, stoneType, endsTotal, condition }) {
   G.mode = mode;
   G.screen = 'match';
   G.banner = null;
+  G.annotations = [];
+  G.endScores = [];
+  G.calledShot = null;
+  G.aim.call = 'FREE AIM';
   setVenue(venue, condition);
   setRival(rival);
   G.stoneType = stoneType || STONE_TYPES[0];
@@ -320,7 +329,7 @@ function startMatch({ mode, venue, rival, stoneType, endsTotal, condition }) {
   G.hud.score = [0, 0];
   G.hammer = 1; // rival holds first hammer, so the player throws first
   G.hud.modeLabel = mode === 'season' ? 'SEASON' : 'QUICK MATCH';
-  G.controlsHint = 'Mouse aim · wheel power · A/D spin · SPACE deliver · hold mouse/W sweep · SHIFT fast · C house view · ESC quit';
+  G.controlsHint = '1-4 shot call · mouse aim · wheel power · A/D spin · SPACE deliver · hold mouse/W sweep · C house · ESC quit';
   beginEnd();
   setMessage(
     `End 1 — ${G.hammer === 0 ? 'you hold the hammer 🔨' : `${rival.name} hold the hammer 🔨`}`,
@@ -407,14 +416,95 @@ function refreshPrediction() {
     { angle: G.aim.angle, power: G.aim.power, spin: G.aim.spin },
     G.venue, G.condition, G.scars, G.stoneType,
   );
+  G.aim.forecast = scarForecast(G.aim.predicted);
+}
+
+/** Read the predicted line against the groove field: how much of it runs
+ *  in old scars, and whether it rides along them or fights across. */
+function scarForecast(predicted) {
+  if (!predicted || predicted.points.length < 2) return { label: 'CLEAN ICE', pct: 0 };
+  let contact = 0;
+  let alignedSum = 0;
+  let counted = 0;
+  const pts = predicted.points;
+  for (let i = 1; i < pts.length; i++) {
+    const p = pts[i];
+    if (p.x < SHEET.hogFarX - 6) continue; // grooves only matter late
+    counted++;
+    // A stone is ~0.29 m wide: sample across its running band, not just
+    // the centre line, and take the deepest groove it would touch.
+    let ice = G.scars.sample(p.x, p.z);
+    for (const off of [-0.18, 0.18]) {
+      const side = G.scars.sample(p.x, p.z + off);
+      if (side.depth > ice.depth) ice = side;
+    }
+    if (ice.depth > 0.3) {
+      contact++;
+      const segX = p.x - pts[i - 1].x;
+      const segZ = p.z - pts[i - 1].z;
+      const len = Math.hypot(segX, segZ) || 1;
+      alignedSum += Math.abs((segX / len) * ice.dx + (segZ / len) * ice.dz);
+    }
+  }
+  const pct = counted ? Math.round((contact / counted) * 100) : 0;
+  const restDepth = G.scars.sample(predicted.rest.x, predicted.rest.z).depth;
+  let label = 'CLEAN ICE';
+  if (pct >= 12) {
+    const aligned = contact ? alignedSum / contact : 0;
+    if (restDepth > 0.55 && aligned > 0.55) label = 'SETTLE';
+    else label = aligned > 0.68 ? 'RIDE' : 'FIGHT';
+  }
+  return { label, pct };
+}
+
+const SHOT_CALLS = { 1: 'DRAW', 2: 'GUARD', 3: 'TAKEOUT', 4: 'FREEZE' };
+
+/** Keys 1-4: call the shot — presets that really set angle/power/spin.
+ *  Curl bends toward +z with positive spin, so aim off-line against it. */
+function applyShotCall(n) {
+  const call = SHOT_CALLS[n];
+  if (!call) return;
+  const aim = G.aim;
+  const dp = drawPower();
+  aim.call = call;
+  G.calledShot = null; // armed on delivery, with pre-throw snapshot
+  const aimAt = (tx, tz, power, spin) => {
+    aim.spin = spin;
+    // Compensate late curl: start the line on the opposite side.
+    const curlOffset = spin * 0.55;
+    aim.angle = clamp(Math.atan2(tz - curlOffset, tx - SHEET.hackX), -0.1, 0.1);
+    aim.power = clamp(power, 3.4, dp * 1.5);
+  };
+  if (call === 'DRAW') {
+    aimAt(SHEET.houseX, 0, dp * 0.995, 0.55);
+  } else if (call === 'GUARD') {
+    // Short of the house, offset to cover the centre line approach.
+    const gx = SHEET.houseX - SHEET.houseR - 1.15;
+    aimAt(gx, 0.45, dp * Math.sqrt((gx - SHEET.hackX) / (SHEET.houseX - SHEET.hackX)), 0.35);
+  } else if (call === 'TAKEOUT') {
+    const rivals = G.stones.filter((s) => s.alive && s.team === 1 && s.x > SHEET.hogFarX - 2);
+    const target = rivals.length
+      ? rivals.reduce((a, b) => (distToButton(a) < distToButton(b) ? a : b))
+      : null;
+    aimAt(target ? target.x : SHEET.houseX, target ? target.z : 0, dp * 1.32, 0.12);
+    aim.callTargetId = target ? target.id : null;
+  } else if (call === 'FREEZE') {
+    const counting = G.countingStone;
+    const tx = counting ? counting.x - 0.32 : SHEET.houseX;
+    const tz = counting ? counting.z : 0;
+    aimAt(tx, tz, dp * 0.99, 0.5);
+    aim.callTargetId = counting ? counting.id : null;
+  }
+  refreshPrediction();
+  sound.uiClick();
 }
 
 function houseScale() {
-  return clamp(Math.min(renderer.w / 15.5, renderer.h / 8.6), 52, 118);
+  return clamp(Math.min(renderer.w / 13.5, renderer.h / 7.6), 60, 132);
 }
 function aimCamera() {
   if (G.houseView) G.cameraGoal = { x: 36.4, scale: houseScale() };
-  else G.cameraGoal = { x: 23.5, scale: clamp(renderer.w / 47, 22, 34) };
+  else G.cameraGoal = { x: 24.5, scale: clamp(renderer.w / 41, 25, 39) };
 }
 
 function snapshotGuards(thrower) {
@@ -435,6 +525,17 @@ function deliver(team, shot) {
   stone.delivered = true;
   G.stones.push(stone);
   G.activeStone = stone;
+  if (team === 0 && G.aim.call && G.aim.call !== 'FREE AIM') {
+    G.calledShot = {
+      call: G.aim.call,
+      targetId: G.aim.callTargetId ?? null,
+      rivalsBefore: G.stones
+        .filter((s) => s.team === 1 && s.alive)
+        .map((s) => ({ id: s.id, x: s.x, z: s.z })),
+    };
+  } else if (team === 0) {
+    G.calledShot = null;
+  }
   G.guardsBefore = snapshotGuards(team);
   G.phase = 'sliding';
   G.aim.active = false;
@@ -454,6 +555,9 @@ function startChallenge(challenge) {
   G.mode = 'challenge';
   G.screen = 'match';
   G.banner = null;
+  G.annotations = [];
+  G.calledShot = null;
+  G.aim.call = 'FREE AIM';
   G.challenge = challenge;
   setVenue(VENUES[challenge.venue], CONDITIONS[0]);
   setRival(TEAMS[Math.min(TEAMS.length - 1, Math.floor(CHALLENGES.indexOf(challenge) / 5))]);
@@ -481,6 +585,9 @@ function startPractice(venue) {
   G.mode = 'practice';
   G.screen = 'match';
   G.banner = null;
+  G.annotations = [];
+  G.calledShot = null;
+  G.aim.call = 'FREE AIM';
   setVenue(venue, CONDITIONS[0]);
   setRival(TEAMS[0]);
   G.stoneType = STONE_TYPES[0];
@@ -529,11 +636,17 @@ function updateSliding(dt) {
       brush.active = Math.hypot(brush.x - ahead.x, brush.z - ahead.z) < 1.15;
       brush.visible = true;
     } else if (active.team === 1) {
+      // Rival sweepers work visibly: brush sways side to side ahead of
+      // the stone, and they jump on it when it looks short OR when a
+      // deep groove ahead would steer it away (sweeping erases scars).
       brush.x = ahead.x;
-      brush.z = ahead.z;
+      brush.z = ahead.z + Math.sin(G.time * 9) * 0.22;
       brush.visible = true;
       const restX = active.x + (stoneSpeed(active) ** 2) / (2 * G.venue.friction);
-      brush.active = restX < SHEET.houseX - 0.4 && rng() < G.rival.skill + 0.25;
+      const grooveAhead = G.scars.sample(ahead.x + 0.6, ahead.z).depth > 0.5
+        || G.scars.sample(ahead.x + 1.4, ahead.z).depth > 0.6;
+      brush.active = (restX < SHEET.houseX - 0.4 || grooveAhead)
+        && rng() < G.rival.skill + 0.35;
     }
     if (brush.active) {
       G.scars.melt(brush.x, brush.z, 0.42, simDt * 0.3);
@@ -577,6 +690,40 @@ function updateSliding(dt) {
   sound.slide(speed, brush.active);
 
   if (!anyMoving()) settleThrow();
+}
+
+/** Grade a called shot (keys 1-4) once the player's stone settles. */
+function gradeCalledShot(stone) {
+  const called = G.calledShot;
+  G.calledShot = null;
+  if (!called || !stone || stone.team !== 0) return;
+  let made = false;
+  if (called.call === 'DRAW') {
+    made = stone.alive && distToButton(stone) <= SHEET.houseR + STONE_R;
+  } else if (called.call === 'GUARD') {
+    made = stone.alive && stone.x > SHEET.hogFarX && stone.x < SHEET.teeX
+      && distToButton(stone) > SHEET.houseR && Math.abs(stone.z) < 1.3;
+  } else if (called.call === 'TAKEOUT') {
+    made = called.rivalsBefore.some((before) => {
+      const now = G.stones.find((s) => s.id === before.id);
+      return !now || !now.alive
+        || Math.hypot(now.x - before.x, now.z - before.z) > 0.3
+        || distToButton(now) > SHEET.houseR + STONE_R && distToButton({ x: before.x, z: before.z }) <= SHEET.houseR + STONE_R;
+    }) || stone.touchedStone;
+  } else if (called.call === 'FREEZE') {
+    const target = G.stones.find((s) => s.id === called.targetId);
+    made = stone.alive && (target
+      ? Math.hypot(stone.x - target.x, stone.z - target.z) < 0.85
+      : distToButton(stone) <= SHEET.houseR + STONE_R);
+  }
+  const fx = clamp(stone.x, 6, 41);
+  const fz = clamp(stone.z, -2.3, 2.3);
+  if (made) {
+    floater(fx, fz, `Called it — ${called.call} ✓`, '#ffc440');
+    sound.scoreChime(2);
+  } else {
+    floater(fx, fz, `Off call — ${called.call}`, '#ff9a9a');
+  }
 }
 
 function settleThrow() {
@@ -624,6 +771,8 @@ function settleThrow() {
     }
   }
 
+  gradeCalledShot(stone);
+
   if (G.mode === 'practice') {
     const mine = G.stones.filter((s) => s.alive && s.team === 0);
     const best = mine.length ? Math.min(...mine.map(distToButton)) : null;
@@ -664,6 +813,9 @@ function finishEnd() {
     if (scored.team === 0) sound.scoreChime(scored.points);
     G.hammer = 1 - scored.team; // scorer gives up the hammer
   }
+  G.endScores[endNo - 1] = scored.team === null
+    ? { you: 0, them: 0 }
+    : { you: scored.team === 0 ? scored.points : 0, them: scored.team === 1 ? scored.points : 0 };
   lines.push(`Score: You ${G.hud.score[0]} — ${G.hud.score[1]} ${G.rival.name}`);
   lines.push(`The scars stay: house ice memory is now ${Math.round(G.scars.houseScarLevel() * 100)}%.`);
   updateHud();
@@ -830,6 +982,7 @@ window.addEventListener('keydown', (e) => {
   if (key === 'm') {
     const muted = !sound.muted;
     sound.setMuted(muted);
+    G.muted = muted;
     store.set('muted', muted);
     return;
   }
@@ -894,6 +1047,7 @@ window.addEventListener('keydown', (e) => {
     return;
   }
   if (G.phase !== 'aim') return;
+  if (['1', '2', '3', '4'].includes(key)) return applyShotCall(Number(key));
   const aim = G.aim;
   if (key === 'arrowup') { aim.power = clamp(aim.power + 0.07, 3.4, aim.drawPower * 1.5); refreshPrediction(); }
   else if (key === 'arrowdown') { aim.power = clamp(aim.power - 0.07, 3.4, aim.drawPower * 1.5); refreshPrediction(); }
@@ -961,19 +1115,25 @@ function poseStones(list) {
 
 function poseScarredHouse() {
   G.scars.clear();
-  // A match's worth of grooves converging on the house.
-  const lines = [
-    [18, -1.5, 37.6, -0.35, 0.75], [16, 1.7, 38.3, 0.55, 0.65],
-    [24, -0.6, 38.1, 0.08, 0.9], [22, 0.9, 37.4, -0.8, 0.55],
-    [28, 1.9, 39.2, 1.1, 0.5], [26, -2.0, 36.8, -1.3, 0.6],
-    [30, 0.25, 38.05, -0.05, 1.0], [20, -0.15, 35.2, 0.75, 0.45],
-    [32, -1.1, 39.6, -0.5, 0.5], [14, 0.4, 34.6, -0.45, 0.4],
+  // A match's worth of CURVED grooves (stones curl, so scars bend),
+  // converging on the house — one deep "highway" groove ends at the
+  // button. [x1,z1, controlX,controlZ, x2,z2, depth]
+  const curves = [
+    [23, -1.95, 34, -1.7, 38.02, -0.06, 1.5], // the highway, bending to the button
+    [21, 2.0, 30.5, 1.9, 38.45, 0.62, 1.05],
+    [25, -0.7, 32.5, 0.75, 37.5, 0.95, 0.85],
+    [24, 1.0, 32, -0.75, 38.8, -0.85, 0.95],
+    [28, 2.2, 35, 1.85, 39.3, 1.05, 0.65],
+    [26, -2.2, 33.5, -2.0, 37.0, -1.3, 0.75],
+    [19, 0.35, 28, -0.9, 35.2, -0.7, 0.6],
   ];
-  for (const [x1, z1, x2, z2, d] of lines) G.scars.carveLine(x1, z1, x2, z2, d);
+  for (const [x1, z1, cx, cz, x2, z2, d] of curves) {
+    G.scars.carveCurve(x1, z1, cx, cz, x2, z2, d);
+  }
   // A swept slick trail crossing the grooves.
   for (let i = 0; i <= 22; i++) {
     const t = i / 22;
-    G.scars.melt(lerp(30, 37.8, t), lerp(-1.15, 0.18, t), 0.4, 0.16);
+    G.scars.melt(lerp(30, 37.8, t), lerp(-1.15, 0.18, t), 0.4, 0.13);
   }
 }
 
@@ -988,6 +1148,10 @@ function poseTitleScene() {
   G.camera = { x: 36.2, scale: houseScale() };
   G.cameraGoal = { ...G.camera };
   G.countingStone = G.stones[0];
+  G.annotations = [
+    { x: 34.4, z: -0.85, text: 'old grooves steer new stones', dx: -300, dy: 165 },
+    { x: 38.12, z: -0.14, text: 'counting stone', dx: 235, dy: 175 },
+  ];
 }
 
 function setupShot(name) {
@@ -1000,6 +1164,8 @@ function setupShot(name) {
   }
   G.screen = 'match';
   G.mode = 'match';
+  G.annotations = [];
+  G.endScores = [];
   setVenue(VENUES[5], CONDITIONS[1]);
   setRival(TEAMS[7]);
   G.hud.modeLabel = 'QUICK MATCH';
@@ -1013,14 +1179,23 @@ function setupShot(name) {
       [0, 38.1, -0.12], [1, 37.5, 0.66], [0, 38.8, 0.8], [1, 36.85, -1.0],
       [0, 35.55, 0.32], [1, 39.35, -0.62], [0, 37.15, 1.38], [1, 34.9, -0.4],
     ]);
-    const slider = makeStone(0, 34.1, -0.72, STONE_TYPES[0]);
-    slider.vx = 2.6; slider.vz = 0.35; slider.moving = true; slider.delivered = true;
+    const slider = makeStone(0, 34.6, -0.99, STONE_TYPES[0]); // on the highway groove
+    slider.vx = 2.6; slider.vz = 0.45; slider.moving = true; slider.delivered = true;
     G.stones.push(slider);
     G.brush = {
-      x: 34.62, z: -0.62, active: true, visible: true, team: 0,
-      trail: Array.from({ length: 16 }, (_, i) => ({ x: 32.6 + i * 0.13, z: -1.05 + i * 0.028 })),
+      x: 35.15, z: -0.82, active: true, visible: true, team: 0,
+      trail: Array.from({ length: 16 }, (_, i) => ({ x: 33.2 + i * 0.13, z: -1.38 + i * 0.037 })),
     };
     G.thrown = [6, 6];
+    G.endScores = [
+      { you: 2, them: 0 }, { you: 0, them: 1 }, { you: 1, them: 0 },
+      { you: 0, them: 2 }, { you: 1, them: 0 },
+    ]; // sums to the 4-3 on the HUD
+    G.annotations = [
+      { x: 34.6, z: -0.99, text: 'old groove steers this stone', dx: -95, dy: -112 },
+      { x: 35.15, z: -0.82, text: 'sweeping erases scars', dx: 5, dy: 165 },
+      { x: 38.1, z: -0.12, text: 'counting stone', dx: 168, dy: -118 },
+    ];
     setMessage('End 6 — your stone is riding the old groove home',
       'Sweep to straighten it, or let the scar steer. The ice remembers.');
     G.camera = { x: 36.3, scale: houseScale() };
@@ -1034,6 +1209,10 @@ function setupShot(name) {
       trail: Array.from({ length: 20 }, (_, i) => ({ x: 27.9 + i * 0.11, z: 0.72 - i * 0.013 })),
     };
     G.thrown = [4, 5];
+    G.endScores = [
+      { you: 2, them: 0 }, { you: 0, them: 1 }, { you: 1, them: 0 },
+      { you: 0, them: 2 }, { you: 1, them: 0 },
+    ];
     setMessage('SWEEP! Melting the scar away ahead of the stone',
       'Brushing drops friction, straightens curl — and erases grooves.');
     G.camera = { x: 33.4, scale: clamp(renderer.w / 24, 44, 62) };
@@ -1048,16 +1227,20 @@ function setupShot(name) {
       lines: [
         'Two points, well read.',
         `Score: You 6 — 3 ${G.rival.name}`,
-        'The scars stay: house ice memory is now 58%.',
+        'The scars stay — the next end is played on this same written ice.',
       ],
       prompt: 'ENTER / click — next end',
     };
     G.hud.score = [6, 3];
+    G.endScores = [
+      { you: 2, them: 0 }, { you: 0, them: 1 }, { you: 1, them: 0 },
+      { you: 0, them: 2 }, { you: 1, them: 0 }, { you: 2, them: 0 },
+    ];
     setMessage('', '');
     G.camera = { x: 36.4, scale: houseScale() };
   }
   G.cameraGoal = { ...G.camera };
-  G.controlsHint = 'Mouse aim · wheel power · A/D spin · SPACE deliver · hold mouse/W sweep · SHIFT fast · C house view · ESC quit';
+  G.controlsHint = '1-4 shot call · mouse aim · wheel power · A/D spin · SPACE deliver · hold mouse/W sweep · C house · ESC quit';
   updateHud();
   G.hud.stonesLeft = [8 - G.thrown[0], 8 - G.thrown[1]];
 }
@@ -1116,6 +1299,7 @@ requestAnimationFrame(frame);
 window.__game = {
   G, VENUES, TEAMS, CHALLENGES, STONE_TYPES, CONDITIONS,
   startMatch, startChallenge, startPractice, deliver, showTitle,
+  applyShotCall, finishEnd, sound,
   scoreEnd: () => scoreEnd(G.stones),
   setAim(angle, power, spin) {
     G.aim.angle = angle; G.aim.power = power; G.aim.spin = spin;

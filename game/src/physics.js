@@ -109,6 +109,29 @@ export class ScarField {
     }
   }
 
+  /** Carve a quadratic-bezier groove: start, control point, end.
+   *  Real stones curl, so preset scars curve — direction memory follows
+   *  the tangent, so later stones are steered around the bend. */
+  carveCurve(x1, z1, cx, cz, x2, z2, depth) {
+    const approx = Math.hypot(cx - x1, cz - z1) + Math.hypot(x2 - cx, z2 - cz);
+    const steps = Math.max(4, Math.ceil(approx / (this.cell * 0.5)));
+    for (let s = 0; s <= steps; s++) {
+      const t = s / steps;
+      const u = 1 - t;
+      const x = u * u * x1 + 2 * u * t * cx + t * t * x2;
+      const z = u * u * z1 + 2 * u * t * cz + t * t * z2;
+      // Tangent of the quadratic bezier at t.
+      let tx = 2 * u * (cx - x1) + 2 * t * (x2 - cx);
+      let tz = 2 * u * (cz - z1) + 2 * t * (z2 - cz);
+      const len = Math.hypot(tx, tz) || 1;
+      tx /= len; tz /= len;
+      // Small per-step amount: steps are dense, and a light touch keeps
+      // the centre row deeper than the cross-spread rows beside it, so
+      // the groove reads as one ribbon instead of three stripes.
+      this.carve(x, z, tx, tz, depth * 0.22);
+    }
+  }
+
   /** Sweeping melts: scars shallow out, surface goes slick. */
   melt(x, z, radius, amount) {
     const r = Math.ceil(radius / this.cell);

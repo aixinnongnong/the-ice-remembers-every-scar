@@ -118,6 +118,7 @@ export class Renderer {
     this.drawAim(state);
     this.drawStones(state);
     this.drawBrush(state);
+    this.drawAnnotations(state);
     this.drawParticles(state);
     this.drawFloaters(state);
     this.drawHud(state);
@@ -173,7 +174,8 @@ export class Renderer {
     const label = `${venue.name.toUpperCase()} · ${venue.place.toUpperCase()}`;
     for (let x = 6; x < SHEET.length; x += 13) {
       ctx.fillText(label, this.sx(state, x), top - 22);
-      ctx.fillText(label, this.sx(state, x + 6.5), bottom + 34);
+      // Bottom stencil only when it clears the minimap strip.
+      if (bottom + 34 < this.h - 112) ctx.fillText(label, this.sx(state, x + 6.5), bottom + 34);
     }
   }
 
@@ -277,7 +279,7 @@ export class Renderer {
         const i = iz * scars.nx + ix;
         const depth = scars.depth[i];
         const slick = scars.slick[i];
-        if (depth < 0.035 && slick < 0.05) continue;
+        if (depth < 0.02 && slick < 0.05) continue;
         const c = scars.cellCenter(i);
         if (c.x < x0 || c.x > x1) continue;
         const px = this.sx(state, c.x);
@@ -289,24 +291,33 @@ export class Renderer {
           ctx.arc(px, py, scars.cell * s * 0.72, 0, Math.PI * 2);
           ctx.fill();
         }
-        if (depth >= 0.035) {
+        if (depth >= 0.02) {
           const d = Math.min(1.3, depth);
-          const half = scars.cell * s * (0.55 + d * 0.35);
+          const half = scars.cell * s * (1.05 + d * 0.35);
           const dx = scars.dirX[i];
           const dz = scars.dirZ[i];
-          // Groove shadow, then a bright lip on one side: carved, not drawn.
-          ctx.strokeStyle = `rgba(38,74,116,${0.16 + d * 0.42})`;
-          ctx.lineWidth = Math.max(1.2, s * 0.045 * (0.5 + d));
-          ctx.beginPath();
-          ctx.moveTo(px - dx * half, py - dz * half);
-          ctx.lineTo(px + dx * half, py + dz * half);
-          ctx.stroke();
-          ctx.strokeStyle = `rgba(255,255,255,${0.10 + d * 0.30})`;
-          ctx.lineWidth = Math.max(0.8, s * 0.02 * (0.5 + d));
-          ctx.beginPath();
-          ctx.moveTo(px - dx * half - dz * 2, py - dz * half + dx * 2);
-          ctx.lineTo(px + dx * half - dz * 2, py + dz * half + dx * 2);
-          ctx.stroke();
+          const seg = (ox, oy) => {
+            ctx.beginPath();
+            ctx.moveTo(px - dx * half + ox, py - dz * half + oy);
+            ctx.lineTo(px + dx * half + ox, py + dz * half + oy);
+            ctx.stroke();
+          };
+          // Carved ribbon, three passes: soft wide under-glow, narrower
+          // dark core, bright lip on one side. Low alphas keep it a groove
+          // in ice, not a barcode stripe.
+          ctx.strokeStyle = `rgba(90,150,205,${0.07 + d * 0.13})`;
+          ctx.lineWidth = Math.max(3, s * 0.14 * (0.5 + d));
+          seg(0, 0);
+          // Cross-spread shoulder rows only get the glow; the darkest
+          // row carries the core, so one groove = one ribbon.
+          const shoulder = iz > 0 && scars.depth[i - scars.nx] > depth * 1.3;
+          if (shoulder) continue;
+          ctx.strokeStyle = `rgba(30,64,104,${0.12 + d * 0.34})`;
+          ctx.lineWidth = Math.max(1.4, s * 0.05 * (0.5 + d));
+          seg(0, 0);
+          ctx.strokeStyle = `rgba(255,255,255,${0.08 + d * 0.22})`;
+          ctx.lineWidth = Math.max(0.8, s * 0.018 * (0.5 + d));
+          seg(-dz * Math.max(1.5, s * 0.035), dx * Math.max(1.5, s * 0.035));
         }
       }
     }
@@ -323,7 +334,7 @@ export class Renderer {
       const px = this.sx(state, stone.x);
       const py = this.sz(state, stone.z);
       if (px < -80 || px > this.w + 80) continue;
-      const r = Math.max(7, STONE_R * s);
+      const r = Math.max(9, STONE_R * s * 1.28); // render-only: physics STONE_R unchanged
       const team = state.teamColors[stone.team];
 
       // Contact shadow, offset down-sheet.
@@ -414,6 +425,38 @@ export class Renderer {
     }
   }
 
+  // -- mechanism annotations: leader line + pill label ----------------------
+  drawAnnotations(state) {
+    const list = state.annotations;
+    if (!list || !list.length) return;
+    const { ctx } = this;
+    ctx.font = '700 14px system-ui, sans-serif';
+    for (const a of list) {
+      const px = this.sx(state, a.x);
+      const py = this.sz(state, a.z);
+      const lx = px + (a.dx || 0);
+      const ly = py + (a.dy || 0);
+      const w = ctx.measureText(a.text).width + 26;
+      const boxX = clamp(lx - w / 2, 8, this.w - w - 8);
+      const boxY = clamp(ly - 16, 72, this.h - 44);
+      ctx.strokeStyle = 'rgba(255,196,64,0.95)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(px, py);
+      ctx.lineTo(boxX + w / 2, boxY + (py < boxY ? 0 : 32));
+      ctx.stroke();
+      ctx.fillStyle = '#ffc440';
+      ctx.beginPath(); ctx.arc(px, py, 4.5, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = 'rgba(6,20,36,0.92)';
+      ctx.beginPath(); ctx.roundRect(boxX, boxY, w, 32, 16); ctx.fill();
+      ctx.strokeStyle = 'rgba(255,196,64,0.8)';
+      ctx.lineWidth = 1.5; ctx.stroke();
+      ctx.fillStyle = '#ffe9b0';
+      ctx.textAlign = 'center';
+      ctx.fillText(a.text, boxX + w / 2, boxY + 21);
+    }
+  }
+
   // -- aiming ----------------------------------------------------------------
   drawAim(state) {
     if (!state.aim || !state.aim.active) return;
@@ -422,13 +465,15 @@ export class Renderer {
     const aim = state.aim;
     // Predicted path over the scarred ice (ghost simulation, no stones).
     if (aim.predicted && aim.predicted.points.length > 1) {
-      ctx.fillStyle = 'rgba(255,255,255,0.9)';
       aim.predicted.points.forEach((p, i) => {
         if (i === 0) return;
         const fade = 1 - i / aim.predicted.points.length;
-        ctx.globalAlpha = 0.25 + fade * 0.65;
+        const inGroove = state.scars && state.scars.sample(p.x, p.z).depth > 0.45;
+        ctx.fillStyle = inGroove ? '#ffc440' : 'rgba(255,255,255,0.9)';
+        ctx.globalAlpha = inGroove ? 0.95 : 0.25 + fade * 0.65;
         ctx.beginPath();
-        ctx.arc(this.sx(state, p.x), this.sz(state, p.z), Math.max(2, s * 0.035), 0, Math.PI * 2);
+        ctx.arc(this.sx(state, p.x), this.sz(state, p.z),
+          Math.max(2, s * (inGroove ? 0.05 : 0.035)), 0, Math.PI * 2);
         ctx.fill();
       });
       ctx.globalAlpha = 1;
@@ -473,11 +518,11 @@ export class Renderer {
     const { ctx } = this;
     const aim = state.aim;
     const x = 26;
-    const y = this.h - 148;
-    const w = 300;
+    const y = this.h - 196;
+    const w = 316;
     ctx.fillStyle = 'rgba(6,20,36,0.82)';
     ctx.beginPath();
-    ctx.roundRect(x - 12, y - 34, w + 24, 158, 14);
+    ctx.roundRect(x - 12, y - 34, w + 24, 206, 14);
     ctx.fill();
     ctx.strokeStyle = 'rgba(140,190,240,0.35)';
     ctx.stroke();
@@ -527,9 +572,20 @@ export class Renderer {
       ? 'Spin: dead straight'
       : `Spin: ${aim.spin > 0 ? 'in-turn ↷' : 'out-turn ↶'} ${Math.abs(aim.spin).toFixed(2)}`;
     ctx.fillText(spinLabel, x, cy + 30);
+    // Shot call (keys 1-4) + scar forecast for the predicted line.
+    const call = aim.call || 'FREE AIM';
+    ctx.fillStyle = '#ffc440';
+    ctx.font = '800 14px system-ui, sans-serif';
+    ctx.fillText(`CALL: ${call}`, x, cy + 52);
     ctx.fillStyle = '#9fc6ee';
-    ctx.font = '500 12px system-ui, sans-serif';
-    ctx.fillText('Mouse aim · wheel / ↑↓ power · A/D spin · SPACE deliver', x, cy + 50);
+    ctx.font = '600 12px system-ui, sans-serif';
+    ctx.fillText('1 DRAW · 2 GUARD · 3 TAKEOUT · 4 FREEZE', x + 118, cy + 52);
+    const fc = aim.forecast;
+    if (fc) {
+      ctx.fillStyle = fc.label === 'CLEAN ICE' ? '#8fd0ff' : '#ffc440';
+      ctx.font = '800 13.5px system-ui, sans-serif';
+      ctx.fillText(`SCAR FORECAST: ${fc.label} · ${fc.pct}% in grooves`, x, cy + 74);
+    }
   }
 
   // -- brush, particles, floaters ---------------------------------------------
@@ -554,27 +610,32 @@ export class Renderer {
       });
       ctx.stroke();
     }
-    // Handle angling up-sheet, head across the ice.
-    const sway = brush.active ? Math.sin(state.time * 26) * s * 0.05 : 0;
-    ctx.strokeStyle = '#5a4632';
-    ctx.lineWidth = Math.max(3, s * 0.045);
-    ctx.lineCap = 'round';
-    ctx.beginPath();
-    ctx.moveTo(px + sway, py);
-    ctx.lineTo(px - s * 0.85, py - s * 0.95);
-    ctx.stroke();
-    ctx.save();
-    ctx.translate(px + sway, py);
-    ctx.rotate(brush.active ? Math.sin(state.time * 26) * 0.16 : 0.1);
-    ctx.fillStyle = team.main;
-    ctx.beginPath();
-    ctx.roundRect(-s * 0.30, -s * 0.085, s * 0.60, s * 0.17, 5);
-    ctx.fill();
-    ctx.fillStyle = 'rgba(255,255,255,0.85)';
-    for (let i = -4; i <= 4; i++) {
-      ctx.fillRect(i * s * 0.062 - 1, s * 0.06, 2, s * 0.09);
-    }
-    ctx.restore();
+    // Two sweepers, as in real curling: main brush ahead of the stone,
+    // second smaller brush offset behind it, both swaying side to side.
+    const drawOneBrush = (bx, by, scale, phase) => {
+      const sway = brush.active ? Math.sin(state.time * 26 + phase) * s * 0.05 * scale : 0;
+      ctx.strokeStyle = '#5a4632';
+      ctx.lineWidth = Math.max(3, s * 0.045 * scale);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(bx + sway, by);
+      ctx.lineTo(bx - s * 0.85 * scale, by - s * 0.95 * scale);
+      ctx.stroke();
+      ctx.save();
+      ctx.translate(bx + sway, by);
+      ctx.rotate(brush.active ? Math.sin(state.time * 26 + phase) * 0.16 : 0.1);
+      ctx.fillStyle = team.main;
+      ctx.beginPath();
+      ctx.roundRect(-s * 0.30 * scale, -s * 0.085 * scale, s * 0.60 * scale, s * 0.17 * scale, 5);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.85)';
+      for (let i = -4; i <= 4; i++) {
+        ctx.fillRect(i * s * 0.062 * scale - 1, s * 0.06 * scale, 2, s * 0.09 * scale);
+      }
+      ctx.restore();
+    };
+    drawOneBrush(px - s * 0.78, py - s * 0.58, 0.78, Math.PI); // second sweeper
+    drawOneBrush(px, py, 1, 0); // lead sweeper
     if (brush.active) {
       ctx.fillStyle = '#fff';
       ctx.font = '800 13px system-ui, sans-serif';
@@ -682,6 +743,13 @@ export class Renderer {
     ctx.fillText('stones', this.w - 210, 26);
     ctx.fillText('left', this.w - 210, 50);
 
+    this.drawScoreboard(state);
+    // Sound state, top-right corner under the bar.
+    ctx.textAlign = 'right';
+    ctx.fillStyle = 'rgba(207,230,255,0.8)';
+    ctx.font = '600 12px system-ui, sans-serif';
+    ctx.fillText(state.muted ? '🔇 M unmute' : '🔊 M mute', this.w - 16, 84);
+
     this.drawMinimap(state);
 
     // Message line under the bar.
@@ -742,6 +810,64 @@ export class Renderer {
     ctx.fillText(state.controlsHint || '', cx, this.h - 14);
   }
 
+  // End-by-end scoreboard: ends 1..endsTotal + TOTAL, hammer dot.
+  drawScoreboard(state) {
+    if (state.mode !== 'match' && state.mode !== 'season') return;
+    const ends = state.endsTotal || 8;
+    const scores = state.endScores || [];
+    const { ctx } = this;
+    const cellW = 27;
+    const labelW = 52;
+    const totalW = 48;
+    const w = labelW + ends * cellW + totalW;
+    const x = 14;
+    const y = 74;
+    const rowH = 20;
+    ctx.fillStyle = 'rgba(6,20,36,0.85)';
+    ctx.beginPath(); ctx.roundRect(x, y, w, rowH * 3 + 8, 10); ctx.fill();
+    ctx.strokeStyle = 'rgba(140,190,240,0.35)'; ctx.stroke();
+    ctx.textAlign = 'center';
+    ctx.font = '700 11.5px system-ui, sans-serif';
+    ctx.fillStyle = '#9fc6ee';
+    ctx.fillText('END', x + labelW / 2, y + 17);
+    for (let e = 0; e < ends; e++) {
+      const cx = x + labelW + e * cellW + cellW / 2;
+      ctx.fillStyle = e + 1 === state.end ? '#ffc440' : '#9fc6ee';
+      ctx.fillText(String(e + 1), cx, y + 17);
+    }
+    ctx.fillStyle = '#ffc440';
+    ctx.fillText('TOTAL', x + labelW + ends * cellW + totalW / 2, y + 17);
+    const rows = [
+      { label: 'YOU', team: 0 },
+      { label: state.hud.rivalName || 'RIVAL', team: 1 },
+    ];
+    rows.forEach((row, ri) => {
+      const ry = y + 8 + (ri + 1) * rowH + 9;
+      ctx.fillStyle = state.teamColors[row.team].main;
+      ctx.beginPath(); ctx.arc(x + 12, ry - 4, 5, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#fff';
+      ctx.font = '700 11.5px system-ui, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText(row.label, x + 21, ry, labelW - 22);
+      ctx.textAlign = 'center';
+      ctx.font = '700 13px system-ui, sans-serif';
+      for (let e = 0; e < ends; e++) {
+        const v = scores[e] ? scores[e][row.team === 0 ? 'you' : 'them'] : null;
+        ctx.fillStyle = v ? '#fff' : 'rgba(207,230,255,0.45)';
+        ctx.fillText(v === null || v === undefined ? '·' : String(v),
+          x + labelW + e * cellW + cellW / 2, ry);
+      }
+      ctx.fillStyle = '#ffc440';
+      ctx.font = '800 14px system-ui, sans-serif';
+      ctx.fillText(String(state.hud.score[row.team]),
+        x + labelW + ends * cellW + totalW / 2, ry);
+      if (state.hud.hammer === row.team) {
+        ctx.font = '11px system-ui, sans-serif';
+        ctx.fillText('🔨', x + w - 10, ry);
+      }
+    });
+  }
+
   drawMinimap(state) {
     const { ctx } = this;
     const w = Math.min(560, this.w * 0.44);
@@ -779,10 +905,10 @@ export class Renderer {
       ctx.stroke();
     }
     // Scar smudges on the strip.
-    ctx.fillStyle = 'rgba(38,74,116,0.5)';
+    ctx.fillStyle = 'rgba(38,74,116,0.28)';
     const scars = state.scars;
-    for (let iz = 0; iz < scars.nz; iz += 2) {
-      for (let ix = 0; ix < scars.nx; ix += 2) {
+    for (let iz = 0; iz < scars.nz; iz += 3) {
+      for (let ix = 0; ix < scars.nx; ix += 3) {
         if (scars.depth[iz * scars.nx + ix] < 0.25) continue;
         const c = scars.cellCenter(iz * scars.nx + ix);
         ctx.fillRect(mx(c.x) - 1.5, mz(c.z) - 1.5, 3, 3);
@@ -845,30 +971,68 @@ export class Renderer {
     this.drawSheet(state);
     this.drawScars(state);
     this.drawStones(state);
-    ctx.fillStyle = 'rgba(5,16,28,0.55)';
+    ctx.fillStyle = 'rgba(5,16,28,0.34)'; // lighter: let the scarred ice show
     ctx.fillRect(0, 0, this.w, this.h);
+    this.drawAnnotations(state);
 
     const cx = this.w / 2;
     ctx.textAlign = 'center';
     ctx.fillStyle = '#ffc440';
-    ctx.font = '700 17px system-ui, sans-serif';
-    ctx.fillText('A  C U R L I N G  G A M E  W H E R E  T H E  S H E E T  F I G H T S  B A C K', cx, 118);
+    ctx.font = '700 16px system-ui, sans-serif';
+    ctx.fillText('A  C U R L I N G  G A M E  W H E R E  T H E  S H E E T  F I G H T S  B A C K', cx, 86);
+    ctx.shadowColor = 'rgba(0,0,0,0.65)';
+    ctx.shadowBlur = 14;
     ctx.fillStyle = '#fff';
-    ctx.font = '900 76px system-ui, sans-serif';
-    ctx.fillText('THE ICE REMEMBERS', cx, 196);
+    ctx.font = '900 72px system-ui, sans-serif';
+    ctx.fillText('THE ICE REMEMBERS', cx, 158);
     ctx.fillStyle = '#8fd0ff';
-    ctx.fillText('EVERY SCAR', cx, 272);
+    ctx.fillText('EVERY SCAR', cx, 230);
+    ctx.shadowBlur = 0;
     ctx.fillStyle = '#e8f3ff';
-    ctx.font = '500 20px system-ui, sans-serif';
-    ctx.fillText('Every stone carves a groove the next stone must read, ride, or sweep away.', cx, 318);
-    ctx.fillStyle = '#9fc6ee';
-    ctx.font = '600 16px system-ui, sans-serif';
-    ctx.fillText(state.titleStats || '', cx, 350);
+    ctx.font = '500 19px system-ui, sans-serif';
+    ctx.fillText('Every stone carves a groove the next stone must read, ride, or sweep away.', cx, 268);
+
+    // Scope stats as chips (real counts, passed in via titleStats parts).
+    const chips = (state.titleStats || '').split(' · ').filter(Boolean);
+    ctx.font = '700 14px system-ui, sans-serif';
+    const chipWidths = chips.map((c) => ctx.measureText(c).width + 30);
+    let chipX = cx - (chipWidths.reduce((a, b) => a + b, 0) + (chips.length - 1) * 10) / 2;
+    chips.forEach((chip, i) => {
+      ctx.fillStyle = 'rgba(6,20,36,0.85)';
+      ctx.beginPath(); ctx.roundRect(chipX, 288, chipWidths[i], 30, 15); ctx.fill();
+      ctx.strokeStyle = 'rgba(140,190,240,0.5)'; ctx.stroke();
+      ctx.fillStyle = '#cfe6ff';
+      ctx.fillText(chip, chipX + chipWidths[i] / 2, 308);
+      chipX += chipWidths[i] + 10;
+    });
+
+    // The mechanic in three steps.
+    const steps = ['1  CARVE a groove', '2  READ it next stone', '3  SWEEP it away'];
+    ctx.font = '800 16px system-ui, sans-serif';
+    const stepW = 252;
+    steps.forEach((step, i) => {
+      const sx0 = cx + (i - 1) * (stepW + 34) - stepW / 2;
+      ctx.fillStyle = 'rgba(255,196,64,0.92)';
+      ctx.beginPath(); ctx.roundRect(sx0, 332, stepW, 36, 10); ctx.fill();
+      ctx.fillStyle = '#14273c';
+      ctx.fillText(step, sx0 + stepW / 2, 355);
+      if (i < 2) {
+        ctx.fillStyle = '#ffc440';
+        ctx.font = '900 22px system-ui, sans-serif';
+        ctx.fillText('→', sx0 + stepW + 17, 357);
+        ctx.font = '800 16px system-ui, sans-serif';
+      }
+    });
+
+    // Menu backdrop panel.
+    ctx.fillStyle = 'rgba(6,20,36,0.78)';
+    ctx.beginPath(); ctx.roundRect(cx - 300, 388, 600, 282, 18); ctx.fill();
+    ctx.strokeStyle = 'rgba(140,190,240,0.4)'; ctx.stroke();
 
     // Menu items.
     const items = state.menu.items;
     items.forEach((item, i) => {
-      const y = 420 + i * 56;
+      const y = 436 + i * 52;
       const selected = i === state.menu.index;
       if (selected) {
         ctx.fillStyle = 'rgba(255,196,64,0.16)';
@@ -910,7 +1074,8 @@ export class Renderer {
     const cardW = Math.min(292, (this.w - 120) / cols);
     const rows = Math.ceil(menu.items.length / cols);
     // Fit every row on screen (24 sheets, 60 challenges) by shrinking cards.
-    const cardH = Math.min(menu.cardH || 118, (this.h - 146 - 46) / rows - 12);
+    const previewH = menu.kind === 'challenges' ? 62 : 0;
+    const cardH = Math.min(menu.cardH || 118, (this.h - 146 - 46 - previewH) / rows - 12);
     const gridW = cols * cardW + (cols - 1) * 14;
     const startX = this.w / 2 - gridW / 2;
     const startY = 146;
@@ -935,15 +1100,16 @@ export class Renderer {
       }
       ctx.textAlign = 'left';
       ctx.fillStyle = '#fff';
-      ctx.font = '700 16.5px system-ui, sans-serif';
+      const tiny = cardH < 58; // 60-challenge grid: title + one line only
+      ctx.font = `700 ${tiny ? 14.5 : 16.5}px system-ui, sans-serif`;
       const titleX = item.swatch ? x + 56 : x + 14;
-      ctx.fillText(item.label, titleX, y + 30, cardW - (titleX - x) - 10);
+      ctx.fillText(item.label, titleX, y + (tiny ? 21 : 30), cardW - (titleX - x) - 10);
       ctx.fillStyle = '#9fc6ee';
       const compact = cardH < 100;
       ctx.font = `500 ${compact ? 11.5 : 12.5}px system-ui, sans-serif`;
-      const maxLines = compact ? 3 : 4;
+      const maxLines = tiny ? 1 : compact ? 3 : 4;
       (item.lines || []).slice(0, maxLines).forEach((line, li) => {
-        ctx.fillText(line, x + 14, y + (compact ? 50 : 56) + li * (compact ? 14.5 : 17), cardW - 24);
+        ctx.fillText(line, x + 14, y + (tiny ? 38 : compact ? 50 : 56) + li * (compact ? 14.5 : 17), cardW - 24);
       });
       if (item.badge) {
         ctx.fillStyle = '#ffc440';
@@ -954,6 +1120,21 @@ export class Renderer {
       }
     });
     void rows;
+    // Challenge preview: selected end's goal / throws / venue, full width.
+    if (menu.kind === 'challenges' && menu.items[menu.index]) {
+      const sel = menu.items[menu.index];
+      const py = this.h - 118;
+      ctx.fillStyle = 'rgba(6,20,36,0.9)';
+      ctx.beginPath(); ctx.roundRect(this.w / 2 - 470, py, 940, 54, 12); ctx.fill();
+      ctx.strokeStyle = 'rgba(255,196,64,0.65)'; ctx.stroke();
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#ffc440';
+      ctx.font = '800 17px system-ui, sans-serif';
+      ctx.fillText(`${sel.label} — ${(sel.lines || [])[0] || ''}`, this.w / 2, py + 23);
+      ctx.fillStyle = '#9fc6ee';
+      ctx.font = '500 14px system-ui, sans-serif';
+      ctx.fillText(sel.preview || (sel.lines || [])[1] || '', this.w / 2, py + 44, 900);
+    }
     ctx.textAlign = 'center';
     ctx.fillStyle = 'rgba(207,230,255,0.85)';
     ctx.font = '500 14px system-ui, sans-serif';
@@ -983,6 +1164,10 @@ export class Renderer {
       ['Rules', 'Stones short of the far hog line are removed. Free guards (hog→tee, centre) are protected'],
       ['', 'for the first five stones. Out the sides or past the back line: gone.'],
       ['Camera', 'Follows the stone; C toggles house view while aiming. SHIFT fast-forwards a slide.'],
+      ['Shot calls', 'Keys 1–4 while aiming: 1 DRAW to the button · 2 GUARD short of the house ·'],
+      ['', '3 TAKEOUT the nearest rival stone · 4 FREEZE onto the counting stone.'],
+      ['Forecast', 'The delivery panel reads your predicted line against the grooves: RIDE / FIGHT /'],
+      ['', 'SETTLE / CLEAN ICE, with groove-contact %. Gold dots = deep groove. Call it, then make it.'],
     ];
     ctx.textAlign = 'left';
     rows.forEach(([key, text], i) => {

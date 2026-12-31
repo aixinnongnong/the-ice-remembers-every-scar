@@ -15,11 +15,19 @@ stone, and the sheet you are writing for the stones to come.
   patient / aggressive / chaos) and *scar sense* — how well they read grooves
 - **60 challenge ends** on pre-scarred ice, **6 stone types**, **8 ice conditions**
 - Full match flow: ends, hammer, free-guard zone, hog-line rule, blank ends,
-  extra ends, a 12-team season ladder with a persistent table
+  extra ends, an end-by-end scoreboard, a 12-team season ladder with a
+  persistent table
+- Shot calls (keys 1–4): DRAW / GUARD / TAKEOUT / FREEZE presets, graded
+  when the stone settles ("Called it — DRAW ✓"), plus a scar forecast that
+  reads your predicted line against the grooves — RIDE / FIGHT / SETTLE /
+  CLEAN ICE with groove-contact % (gold dots = deep groove)
+- Two sweepers per team, rival sweepers included: they jump on short stones
+  and on deep grooves ahead that would steer their stone away
 - Physics: curl that breaks late, stone–stone collisions with spin exchange,
   groove steering/trapping, melt-slick sweeping, a ghost prediction path
   that already bends with the scars
-- Procedural WebAudio: ice rumble, brush swish, granite clack, crowd
+- Procedural WebAudio: ice rumble, brush swish, granite clack, crowd, and a
+  quiet ice-room ambience that starts on your first keypress/click
 - No build step, no assets, no network: static files under `game/`
 
 ## Run it
@@ -31,9 +39,10 @@ node serve.ts
 
 Or serve `game/` with any static HTTP server and open `game/index.html`.
 
-**Controls:** mouse aims · wheel / ↑↓ power · A/D spin · SPACE or click
-delivers · hold mouse / W to sweep · SHIFT fast-forwards · C house view ·
-M mute · ESC back.
+**Controls:** 1–4 shot call (DRAW / GUARD / TAKEOUT / FREEZE) · mouse aims ·
+wheel / ↑↓ power · A/D spin · SPACE or click delivers · hold mouse / W to
+sweep · SHIFT fast-forwards · C house view · M mute · ESC back. The delivery
+panel shows your call and the scar forecast for the predicted line.
 
 ## Layout
 
